@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
+	"reflect"
 	"github.com/gopcua/opcua/id"
 	"github.com/gopcua/opcua/ua"
 
@@ -633,8 +633,13 @@ func (o *OpcUAInputClient) MetricForNode(nodeIdx int) telegraf.Metric {
 				o.Log.Errorf("could not unpack variant array of type: %T", typedValue)
 			}
 		} else {
-			fields = map[string]interface{}{
-				nmm.Tag.FieldName: o.LastReceivedData[nodeIdx].Value,
+			switch v := o.LastReceivedData[nodeIdx].Value.(type) {
+			case *ua.ExtensionObject:
+				fields = o.unpackExtensionObject(nmm.Tag.FieldName, v)
+			default:
+				fields = map[string]interface{}{
+					nmm.Tag.FieldName: o.LastReceivedData[nodeIdx].Value,
+				}
 			}
 		}
 	}
@@ -672,6 +677,84 @@ func unpack[Slice ~[]E, E any](prefix string, value Slice) map[string]interface{
 		fields[key] = v
 	}
 	return fields
+}
+
+func (o *OpcUAInputClient) unpackExtensionObject(prefix string, eo *ua.ExtensionObject) map[string]interface{} {
+	fields := make(map[string]interface{})
+
+	if eo == nil {
+		return fields
+	}
+
+	if eo.Value == nil {
+		o.Log.Warnf("extension object %q has nil inner value", prefix)
+		return fields
+	}
+
+	o.flattenValue(fields, prefix, eo.Value)
+	return fields
+}
+
+func (o *OpcUAInputClient) flattenValue(fields map[string]interface{}, prefix string, value interface{}) {
+	if value == nil {
+		return
+	}
+
+	rv := reflect.ValueOf(value)
+
+	// unwrap pointers
+	for rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return
+		}
+		rv = rv.Elem()
+	}
+
+	switch rv.Kind() {
+	case reflect.Struct:
+		rt := rv.Type()
+		for i := 0; i < rv.NumField(); i++ {
+			fieldType := rt.Field(i)
+
+			// skip unexported fields
+			if fieldType.PkgPath != "" {
+				continue
+			}
+
+			fieldValue := rv.Field(i).Interface()
+			key := prefix + "_" + fieldType.Name
+
+			// special case for time
+			if t, ok := fieldValue.(time.Time); ok {
+				fields[key] = t.Format(o.Config.TimestampFormat)
+				continue
+			}
+
+			inner := reflect.ValueOf(fieldValue)
+
+			// unwrap pointers again
+			for inner.IsValid() && inner.Kind() == reflect.Pointer {
+				if inner.IsNil() {
+					fieldValue = nil
+					break
+				}
+				inner = inner.Elem()
+				fieldValue = inner.Interface()
+			}
+
+			if fieldValue == nil {
+				continue
+			}
+
+			if inner.Kind() == reflect.Struct {
+				o.flattenValue(fields, key, fieldValue)
+			} else {
+				fields[key] = fieldValue
+			}
+		}
+	default:
+		fields[prefix] = value
+	}
 }
 
 func (o *OpcUAInputClient) MetricForEvent(nodeIdx int, event *ua.EventFieldList) telegraf.Metric {
